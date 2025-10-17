@@ -18,8 +18,7 @@ from pysnmp.hlapi.v3arch.asyncio import (
     SnmpEngine, CommunityData, UdpTransportTarget, ContextData,
     ObjectType, ObjectIdentity, get_cmd,next_cmd
 )
-
-
+from typing import Optional, Dict, Any
 import ipaddress, unicodedata, re
 
 warnings.filterwarnings(
@@ -29,13 +28,10 @@ warnings.filterwarnings(
     module=r"puresnmp_plugins\..*"
 )
 
-# ------------------------------
-# Constants & paths
-# ------------------------------
 SESSION_FILE = "session.txt"
 # WEBHOOK_URL = "https://dev-gateway.onzitr.com/api/customer/Product/InsertPrinterStats"
-WEBHOOK_URL = "https://stage-gateway.onzitr.com/api/customer/Product/InsertPrinterStats"
-# WEBHOOK_URL = "https://gateway.onzitr.com/api/customer/Product/InsertPrinterStats"
+# WEBHOOK_URL = "https://stage-gateway.onzitr.com/api/customer/Product/InsertPrinterStats"
+WEBHOOK_URL = "https://gateway.onzitr.com/api/customer/Product/InsertPrinterStats"
 APP_NAME = "PrinterManager"
 
 # ################################ fetching a3 and a4 counters ################################
@@ -53,11 +49,11 @@ RICOH_COPY_TOTAL_OID   = "1.3.6.1.4.1.367.3.2.1.2.19.4.0"    # optional
 # Xerox: reliable cross-family is the standard Printer-MIB counter
 PRINTER_MIB_TOTAL_OID  = "1.3.6.1.2.1.43.10.2.1.4.1.1"       # prtMarkerLifeCount.1.1
 
-
+# PWG Imaging Counter MIB root (implemented on some Epson models)
+PWG_IMAGING_COUNTER_ROOT = "1.3.6.1.4.1.2699.1.3"
 # System OIDs for detection
 SYS_DESCR_OID          = "1.3.6.1.2.1.1.1.0"
 SYS_OBJECTID_OID       = "1.3.6.1.2.1.1.2.0"
-
 
 def as_int(value):
     """Robustly coerce common SNMP python/str types to int; None on failure."""
@@ -78,6 +74,7 @@ def as_int(value):
 def detect_vendor(sysdescr: str, sysobjectid: str) -> str:
     s = (sysdescr or "").lower()
     oid = str(sysobjectid or "")
+    EPSON_ENTERPRISE_PREFIX = "1.3.6.1.4.1.1248"
     # Check enterprise roots if present in sysObjectID
     if ".1.3.6.1.4.1.1602" in oid or "canon" in s:
         return "Canon"
@@ -87,11 +84,15 @@ def detect_vendor(sysdescr: str, sysobjectid: str) -> str:
         return "Xerox"
     if ".1.3.6.1.4.1.1347" in oid or "konica" in s or "minolta" in s or "bizhub" in s:
         return "Konica Minolta"
+    if "epson" in s or oid.startswith(EPSON_ENTERPRISE_PREFIX):
+        return "Epson"
     # Fallback: try brand keywords
     if "canon" in s:  return "Canon"
     if "ricoh" in s or "lanier" in s or "savin" in s: return "Ricoh"
     if "xerox" in s:  return "Xerox"
     if "konica" in s or "minolta" in s or "bizhub" in s: return "Konica Minolta"
+    if "epson" in s: return "Epson"
+    if oid.startswith(EPSON_ENTERPRISE_PREFIX): return "Epson"
     return "Unknown"
 
 # def try_fetch_int(ip: str, oid: str, community: str, timeout: int = 2) -> Optional[int]:
@@ -172,14 +173,11 @@ def probe_konica_minolta(ip, community, timeout=2):
         },
     }
 
-
 # ################################ fetching a3 and a4 counters ends here ################################
 
 ################################## fetching errors starts here ##########################################
 
 # --- Printer-MIB enums we care about ---
-
-
 PRT_ALERT = "1.3.6.1.2.1.43.18.1.1"
 ALERT_INSTANCE_CANDIDATES = [f"1.{i}" for i in range(1, 6)]
 PRT_ALERT_SEVERITY = {1:"other", 2:"unknown", 3:"warning", 4:"critical"}
@@ -195,7 +193,6 @@ PRT_ALERT_COLS = {
     "description":PRT_ALERT_BASE + ".8",
     "time":       PRT_ALERT_BASE + ".9",
 }
-
 
 PRT_ALERT_GROUP = {
     3:"input", 4:"output", 5:"marker", 6:"markerSupplies",
@@ -229,7 +226,6 @@ HR_ERR_BITS_CLONE = [
     "outputFull",               # bit 12
     "inputTrayEmpty",           # bit 13
     "overduePreventiveMaintenance" # bit 14
-    # (spec allows more bits; extend if needed)
 ]
 
 def _to_bytes_from_snmp(val) -> bytes:
@@ -241,16 +237,13 @@ def _to_bytes_from_snmp(val) -> bytes:
     s = str(val).strip()
     if s == "" or s == '" "' or s == " ":
         return b""
-    # net-snmp sometimes shows Hex-STRING like "0x00" or "00"
     try:
         if s.startswith("0x"):
             return bytes.fromhex(s[2:])
-        # Hex-STRING printed as spaced hex: "00 FF 01"
         if all(c in "0123456789ABCDEFabcdef " for c in s) and len(s.replace(" ", "")) % 2 == 0:
             return bytes.fromhex(s.replace(" ", ""))
     except Exception:
         pass
-    # fall back: treat as latin-1 bytes
     try:
         return s.encode("latin1", errors="ignore")
     except Exception:
@@ -259,7 +252,6 @@ def _to_bytes_from_snmp(val) -> bytes:
 def parse_hr_printer_error_bits(val) -> list[str]:
     data = _to_bytes_from_snmp(val)
     flags: list[str] = []
-    # The MIB defines up to (at least) 2 octets; scan what we got
     for byte_index, b in enumerate(data[:2]):
         for bit in range(8):
             if b & (1 << bit):
@@ -270,13 +262,11 @@ def parse_hr_printer_error_bits(val) -> list[str]:
                     flags.append(f"bit{idx}")
     return flags
 
-
 def _as_int_safe(v):
     try: return int(str(v))
     except: return None
 
 def _alert_instance_oids(suffix):
-    # suffix like "1.1"
     return {
         "severity":   f"{PRT_ALERT}.2.{suffix}",
         "training":   f"{PRT_ALERT}.3.{suffix}",
@@ -288,22 +278,19 @@ def _alert_instance_oids(suffix):
         "time":       f"{PRT_ALERT}.9.{suffix}",
     }
 
-
 def fetch_prt_alerts_direct(ip, community, timeout=2, max_rows=10):
     """Use GET on known instance OIDs (no walk). Returns list of rows."""
     rows = []
     for suf in ALERT_INSTANCE_CANDIDATES:
         oids = _alert_instance_oids(suf)
-        # If there's no row here, code/severity/group will come back None or an error string.
         sev = fetch_snmp(ip, oids["severity"], community, timeout=timeout)
         grp = fetch_snmp(ip, oids["group"], community, timeout=timeout)
         code = fetch_snmp(ip, oids["code"], community, timeout=timeout)
-
+        
         sev_i = _as_int_safe(sev)
         grp_i = _as_int_safe(grp)
         code_i = _as_int_safe(code)
 
-        # Accept a row if we have at least severity+group+code as integers
         if sev_i is None and grp_i is None and code_i is None:
             continue
 
@@ -354,8 +341,6 @@ def _walk_column(ip, community, col_oid, timeout=2, max_rows=50):
                 return out
     return out
 
-
-
 def walk_prt_alert_table(ip, community, timeout=2, max_rows=50):
     col_maps = {name: _walk_column(ip, community, oid, timeout, max_rows)
                 for name, oid in PRT_ALERT_COLS.items()}
@@ -398,7 +383,6 @@ def enrich_alert_row_with_text(row, toner_level_pct=None, colorant="black"):
 
 
 def fetch_error_logs_generic_clone(ip, community, max_rows=50, timeout=2):
-    # Optional: color/level for nicer messages
     color = fetch_snmp(ip, "1.3.6.1.2.1.43.12.1.1.4.1.1", community, timeout=timeout)
     color = str(color) if color else "black"
     lvl = fetch_snmp(ip, "1.3.6.1.2.1.43.11.1.1.9.1.1", community, timeout=timeout)
@@ -411,10 +395,6 @@ def fetch_error_logs_generic_clone(ip, community, max_rows=50, timeout=2):
     msgs = [enrich_alert_row_with_text(r, toner_level_pct=lvl, colorant=color) for r in rows if r.get("code") is not None]
     print("msgs",msgs)
     if not msgs:
-        # Fallback generic bit flags
-        # bits = str(fetch_snmp(ip, "1.3.6.1.2.1.25.3.5.1.2.1", community, timeout=timeout) or "").strip().strip('"')
-        # if bits and bits != " ":
-        #     msgs.append("Generic printer error state present")
         raw = fetch_snmp(ip, "1.3.6.1.2.1.25.3.5.1.2.1", community, timeout=timeout)  # hrPrinterDetectedErrorState
         flags = parse_hr_printer_error_bits(raw)
         try:
@@ -425,14 +405,11 @@ def fetch_error_logs_generic_clone(ip, community, max_rows=50, timeout=2):
             status_txt = None
 
         if flags:
-            # If you want to be conservative, ignore lone 'offline' if device still answers SNMP, etc.
             msgs.append(" / ".join(flags))
     return msgs
 
 
 ################################## fetching errors ends here ##########################################
-
-
 def is_frozen() -> bool:
     return getattr(sys, "frozen", False)
 
@@ -446,7 +423,6 @@ def resource_path(rel: str) -> Path:
     base = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))
     return (base / rel).resolve()
 
-# Decide where the DB lives
 if is_frozen():
     DATA_DIR = app_data_dir()
 else:
@@ -483,10 +459,6 @@ def ensure_db_seeded():
 
 ensure_db_seeded()
 
-# ------------------------------
-# Scheduler (per-user, no admin)
-# ------------------------------
-
 def _write_hidden_launchers(db_path: Path, webhook_url: str, log_path: Path, launcher_dir: Path):
     launcher_dir.mkdir(parents=True, exist_ok=True)
     launcher_vbs = launcher_dir / "run_collector.vbs"
@@ -499,7 +471,6 @@ def _write_hidden_launchers(db_path: Path, webhook_url: str, log_path: Path, lau
         script_path = str(Path(__file__).resolve())
         call_line = f'"{python_exe}" "{script_path}" --collector --db "{db_path}" --webhook "{webhook_url}" --log "{log_path}"'
 
-    # Do NOT wait (False) to avoid blocking UI
     vbs = f'''Set WshShell = CreateObject("WScript.Shell")
 cmd = "{call_line.replace('"', '""')}"
 WshShell.Run cmd, 0, False
@@ -514,15 +485,11 @@ def install_hourly_job(job_name="PrinterSNMPHourly"):
             user_home    = Path.home()
             launcher_dir = Path(os.getenv("LOCALAPPDATA", str(user_home))) / "PrinterSNMP"
             log_path     = user_home / f".{job_name}.log"
-
             launcher_vbs = _write_hidden_launchers(DB_PATH, WEBHOOK_URL, log_path, launcher_dir)
-
             domain = os.environ.get("USERDOMAIN")
             uname  = os.environ.get("USERNAME", getpass.getuser())
             run_user = f"{domain}\\{uname}" if domain else uname
-
             tr = f'wscript.exe "{launcher_vbs}"'
-
             subprocess.run([
                 "schtasks", "/Create", "/F",
                 "/TN", job_name,
@@ -531,11 +498,8 @@ def install_hourly_job(job_name="PrinterSNMPHourly"):
                 "/RU", run_user,
                 "/RL", "LIMITED",
             ], check=True)
-
-            # Fire-and-forget immediate run
             CREATE_NO_WINDOW = 0x08000000
             subprocess.Popen(["wscript.exe", str(launcher_vbs)], creationflags=CREATE_NO_WINDOW)
-
             try:
                 subprocess.run([
                     "schtasks", "/Create", "/F",
@@ -555,10 +519,8 @@ def install_hourly_job(job_name="PrinterSNMPHourly"):
                     "/F"
                 ]
                 subprocess.run(reg_cmd, check=True)
-
             print(f"✔ Scheduler installed. Log: {log_path}\n"
                   f'Tail it with PowerShell:\n  Get-Content "{log_path}" -Wait')
-
         else:
             log_path = Path.home() / f".{job_name}.log"
             if is_frozen():
@@ -578,7 +540,6 @@ def install_hourly_job(job_name="PrinterSNMPHourly"):
             p.communicate(blob)
             if p.returncode != 0:
                 raise RuntimeError("Failed to write crontab")
-
     except Exception as e:
         print("error message:", str(e))
         raise RuntimeError(f"Failed to create scheduler: {e}")
@@ -604,9 +565,6 @@ def uninstall_hourly_job(job_name="PrinterSNMPHourly"):
         blob = "\n".join(new_lines) + ("\n" if new_lines else "")
         subprocess.run(["crontab", "-"], input=blob, text=True)
 
-# ------------------------------
-# SNMP helpers (shared)
-# ------------------------------
 
 def strict_ipv4(ip_raw: object) -> str:
     if isinstance(ip_raw, (bytes, bytearray)):
@@ -619,7 +577,6 @@ def strict_ipv4(ip_raw: object) -> str:
             s = str(ip_raw)
     else:
         s = str(ip_raw)
-
     s = unicodedata.normalize("NFKC", s).replace("\x00", "").strip()
     s = "".join(ch for ch in s if (ch.isdigit() or ch == "."))
     ipaddress.IPv4Address(s)
@@ -645,12 +602,13 @@ def fetch_snmp(ip: str, oid: str, community: str = "public",
             return f"__SNMP_ERROR__:{errStat.prettyPrint()} at {errIdx}"
         v = varBinds[0][1]
         return v.decode("utf-8", "ignore") if isinstance(v, (bytes, bytearray)) else str(v)
-
     try:
         return asyncio.run(_aget())
     except Exception as e:
         return f"__SNMP_ERROR__:{e}"
 
+
+# ------------------------------ Color toner/ink supplies ------------------------------
 # Printer-MIB supplies helpers
 OID_DESC_BASE  = "1.3.6.1.2.1.43.11.1.1.6.1"   # prtMarkerSuppliesDescription.1.<idx>
 OID_LEVEL_BASE = "1.3.6.1.2.1.43.11.1.1.9.1"   # prtMarkerSuppliesLevel.1.<idx>
@@ -702,30 +660,59 @@ def probe_supplies_colors(ip: str, community: str = "public", max_idx: int = 10,
         level_oid = f"{OID_LEVEL_BASE}.{idx}"
         desc  = fetch_snmp(ip, desc_oid, community, timeout=timeout)
         level = fetch_snmp(ip, level_oid, community, timeout=timeout)
-
         if (isinstance(desc, str) and desc.startswith("__SNMP_ERROR__")) and not _to_int(level, None):
             continue
-
         level_int = _to_int(level, None)
         result["raw"].append({
             "idx": idx,
             "desc": (None if isinstance(desc, str) and desc.startswith("__SNMP_ERROR__") else str(desc)),
             "level": level_int
         })
-
         color = _classify_color(str(desc) if desc else "")
         if color:
             result["colors"][color]["level"]  = level_int
             result["colors"][color]["status"] = _toner_status(level_int)
             result["colors"][color]["desc"]   = None if desc is None else str(desc)
-
     result["is_color"] = any(result["colors"][c]["level"] is not None for c in ("cyan", "magenta", "yellow"))
     return result
 
-# ------------------------------
-# ERROR LOGS: return ONLY real errors as a list of strings.
-# If no errors found -> return empty list (caller will send a text instead).
-# ------------------------------
+def probe_canon_supplies(ip: str, community: str, timeout: int):
+    CANON_OIDS = {
+        "black": "1.3.6.1.4.1.1602.1.11.1.4.1.1.X", 
+        "cyan": "1.3.6.1.4.1.1602.1.11.1.4.1.1.Y", 
+        "magenta": "1.3.6.1.4.1.1602.1.11.1.4.1.1.Z",
+        "yellow": "1.3.6.1.4.1.1602.1.11.1.4.1.1.W",
+    }
+    result = {
+        "is_color": True, # Assume color for Canon G3010
+        "colors": {
+            "black": {"level": None, "status": "Unknown", "desc": "Black Ink"},
+            "cyan": {"level": None, "status": "Unknown", "desc": "Cyan Ink"},
+            "magenta": {"level": None, "status": "Unknown", "desc": "Magenta Ink"},
+            "yellow": {"level": None, "status": "Unknown", "desc": "Yellow Ink"},
+        },
+        "raw": []
+    }
+    idx = 1
+    for color, oid in CANON_OIDS.items():
+        level = fetch_snmp(ip, oid, community, timeout=timeout)
+        level_int = _to_int(level, None)
+        if level_int is not None and level_int >= 0:
+            result["colors"][color]["level"] = level_int
+            result["colors"][color]["status"] = _toner_status(level_int)
+            # result["colors"][color]["desc"] is already set
+
+        # Populate a raw-like structure for consistency
+        result["raw"].append({
+            "idx": idx,
+            "desc": result["colors"][color]["desc"],
+            "level": level_int
+        })
+        idx += 1
+
+    return result
+
+# ------------------------------ Color toner/ink supplies ------------------------------
 
 _HR_ERR_BITS = {
     0:"Low paper", 1:"No paper", 2:"Low toner", 3:"No toner", 4:"Door open",
@@ -733,7 +720,6 @@ _HR_ERR_BITS = {
     9:"Output tray missing", 10:"Marker supply missing", 11:"Output near full",
     12:"Output full", 13:"Input tray empty", 14:"Overdue preventive maintenance"
 }
-
 
 def _octetstring_to_bytes(s: str) -> bytes:
     if s is None:
@@ -765,13 +751,9 @@ def _decode_hr_error_bits_to_messages(s: str) -> list[str]:
                 messages.append(_HR_ERR_BITS[bit_index])
     return messages
 
-# Simple SNMP GET wrapper to string
-
 def _snmp_get_str(ip: str, oid: str, community: str = "public", timeout: int = 2) -> str:
     v = fetch_snmp(ip, oid, community, timeout=timeout)
     return v if isinstance(v, str) else str(v)
-
-# HR indices (no walk)
 
 def fetch_hr_printer_indices(ip: str, community: str = "public",
                              max_index: int = 64, consecutive_misses: int = 8, timeout: int = 2):
@@ -790,12 +772,9 @@ def fetch_hr_printer_indices(ip: str, community: str = "public",
             out.append(idx)
     return out
 
-# Tray & cover issues (no walk)
-
 def fetch_cover_tray_issues(ip: str, community: str = "public", timeout: int = 2) -> list[str]:
     issues: list[str] = []
 
-    # Covers
     COV_BASE = "1.3.6.1.2.1.43.6.1.1.3"
     for idx in range(1, 6):
         raw = _snmp_get_str(ip, f"{COV_BASE}.{idx}", community, timeout)
@@ -806,7 +785,6 @@ def fetch_cover_tray_issues(ip: str, community: str = "public", timeout: int = 2
         if code in (3, 5):  # doorOpen or interlockOpen
             issues.append(f"Cover {idx}: Door open")
 
-    # Tray 1 level (%). 0 -> empty, <20 -> low
     TRAY1_LVL = "1.3.6.1.2.1.43.8.2.1.10.1.1"
     lvl_raw = _snmp_get_str(ip, TRAY1_LVL, community, timeout)
     try:
@@ -817,10 +795,7 @@ def fetch_cover_tray_issues(ip: str, community: str = "public", timeout: int = 2
             issues.append(f"Tray 1: Low (~{lvl}%)")
     except Exception:
         pass
-
     return issues
-
-# Console display buffer (treat each non-empty line as a potential issue string)
 
 def fetch_console_messages(ip: str, community: str = "public", max_lines: int = 64,
                            consecutive_misses: int = 8, timeout: int = 2) -> list[str]:
@@ -838,12 +813,8 @@ def fetch_console_messages(ip: str, community: str = "public", max_lines: int = 
         misses = 0
     return out
 
-# Aggregator: return list[str] of errors; empty list if none
-
 def fetch_error_logs_generic(ip: str, community: str = "public", max_rows: int = 200) -> list[str]:
     messages: list[str] = []
-
-    # A) HR error bits -> human messages (no row if none)
     ERR_OID_BASE = "1.3.6.1.2.1.25.3.5.1.2"
     indices = fetch_hr_printer_indices(ip, community) or [1]
     for idx in indices:
@@ -851,17 +822,11 @@ def fetch_error_logs_generic(ip: str, community: str = "public", max_rows: int =
         if raw and not raw.lower().startswith(("__snmp_error__", "nosuch")):
             msgs = _decode_hr_error_bits_to_messages(raw)
             messages.extend(msgs)
-
-    # B) Cover/Tray synthetic issues
     messages.extend(fetch_cover_tray_issues(ip, community))
-
-    # C) Console lines (if exposed) – add but dedupe
     console = fetch_console_messages(ip, community)
     for line in console:
         if line not in messages:
             messages.append(line)
-
-    # Deduplicate while preserving order
     seen = set()
     unique_msgs = []
     for m in messages:
@@ -870,10 +835,6 @@ def fetch_error_logs_generic(ip: str, community: str = "public", max_rows: int =
             unique_msgs.append(m)
 
     return unique_msgs[:max_rows]
-
-# ------------------------------
-# Collector
-# ------------------------------
 
 def _post_with_retry(url: str, payload: dict, attempts=3, timeout=10):
     last = None
@@ -901,7 +862,6 @@ def collect_once_and_push(db_path: str, webhook_url: str, community: str = "publ
         """)
         rows = cur.fetchall()
         print("printers:", rows)
-
     results = []
     for pid, name, ip_raw, model, serial in rows:
         try:
@@ -909,7 +869,6 @@ def collect_once_and_push(db_path: str, webhook_url: str, community: str = "publ
         except Exception as e:
             results.append((pid, False, f"Bad IP: {ip_raw} -> {e}"))
             continue
-
         OIDS = {
             "total_pages":  "1.3.6.1.2.1.43.10.2.1.4.1.1",
             "toner_level":  "1.3.6.1.2.1.43.11.1.1.9.1.1",
@@ -919,13 +878,9 @@ def collect_once_and_push(db_path: str, webhook_url: str, community: str = "publ
             "sysDescr":    SYS_DESCR_OID,
             "sysObjectID": SYS_OBJECTID_OID,
         }
-
         raw = {k: fetch_snmp(ip, oid, community=community, timeout=2) for k, oid in OIDS.items()}
-        
-        
         vendor = detect_vendor(raw.get("sysDescr"), raw.get("sysObjectID"))
         print("detected vendor:", vendor)
-        # Vendor-specific counters with Canon-style keys
         if vendor == "Canon":
             counters = probe_canon(ip, community, timeout=2)
         elif vendor == "Ricoh":
@@ -935,7 +890,6 @@ def collect_once_and_push(db_path: str, webhook_url: str, community: str = "publ
         elif vendor == "Konica Minolta":
             counters = probe_konica_minolta(ip, community, timeout=2)
         else:
-            # Unknown vendor: fallback to standard
             eng = as_int(raw.get("engine_total_impressions"))
             counters = {
                 "vendor": vendor,
@@ -948,12 +902,7 @@ def collect_once_and_push(db_path: str, webhook_url: str, community: str = "publ
                     "printer_mib_engine_total": PRINTER_MIB_TOTAL_OID,
                 },
             }
-
-        # Merge counters into payload (keeping your existing fields)
         raw.update(counters)
-
-        
-
         # color toners
         color_info = probe_supplies_colors(ip, community=community, max_idx=10, timeout=2)
         raw["is_color_printer"] = color_info["is_color"]
@@ -973,8 +922,7 @@ def collect_once_and_push(db_path: str, webhook_url: str, community: str = "publ
         a3_pages       = _to_int_safe(raw.get("a3_pages"), 0)
         a4_pages       = _to_int_safe(raw.get("a4_pages"), 0)
         cart        = raw.get("cartridge_model")
-        
-
+    
         if toner < 0: toner_status = "Unknown"
         elif toner == 0: toner_status = "Empty"
         elif toner < 20: toner_status = "Low"
@@ -1078,55 +1026,6 @@ def collect_once_and_push(db_path: str, webhook_url: str, community: str = "publ
 
     return results
 
-# ------------------------------
-# Worker/GUI bits
-# ------------------------------
-
-from typing import Optional, Dict, Any
-
-
-
-
-
-# def probe_canon_sheet_counters(ip: str, community: str, timeout: int = 2) -> Optional[Dict[str, int]]:
-#     """Return Canon 'admin panel' style totals if available; else None."""
-#     total = try_fetch_int(ip, CANON_TOTAL_SHEETS_OID, community, timeout)
-#     a3    = try_fetch_int(ip, CANON_A3_SHEETS_OID, community, timeout)
-#     a4    = try_fetch_int(ip, CANON_A4_SHEETS_OID, community, timeout)
-#     # Basic sanity: need total, and at least one of the splits; if both splits present,
-#     # they should approximately sum to total (some models also count other sizes).
-#     if total is None:
-#         return None
-#     result = {"canon_total_sheets": total}
-#     if a3 is not None: result["canon_a3_sheets"] = a3
-#     if a4 is not None: result["canon_a4_sheets"] = a4
-#     return result
-
-
-# def choose_preferred_totals(generic_engine_total: Optional[int],
-#                             vendor_totals: Optional[Dict[str, int]]) -> Dict[str, Any]:
-#     """
-#     Decide which number to publish. If vendor sheet totals exist, prefer them.
-#     Always include both for transparency/debugging.
-#     """
-#     out = {
-#         "engine_total_impressions": generic_engine_total,  # Printer-MIB
-#         "counter_source": "printer_mib_engine"
-#     }
-#     if vendor_totals and "canon_total_sheets" in vendor_totals:
-#         out.update({
-#             "total_pages": vendor_totals["canon_total_sheets"],
-#             "counter_source": "canon_sheets"
-#         })
-#         if "canon_a3_sheets" in vendor_totals: out["a3_pages"] = vendor_totals["canon_a3_sheets"]
-#         if "canon_a4_sheets" in vendor_totals: out["a4_pages"] = vendor_totals["canon_a4_sheets"]
-#     else:
-#         # Fallback: use engine impressions as total_pages to keep API shape stable
-#         out["total_pages"] = generic_engine_total
-#     return out
-
-
-
 
 class SNMPStatusWorker(QThread):
     finished = pyqtSignal(dict)
@@ -1148,27 +1047,14 @@ class SNMPStatusWorker(QThread):
         data = {}
         for k, oid in OIDS.items():
             data[k] = fetch_snmp(self.ip, oid, self.community, timeout=2)
-
+        print("data 0", data)
         # Detect vendor
         vendor = detect_vendor(data.get("sysDescr"), data.get("sysObjectID"))
-        # print("detected vendor:", vendor)
-
-
-        # generic_engine_total = None
-        # try:
-        #     generic_engine_total = int(data.get("engine_total_impressions"))
-        # except Exception:
-        #     pass
-        # print("generic_engine_total", generic_engine_total)
-        # if vendor == "canon":
-        #     # 2) Vendor probes (Canon first; add Ricoh/Xerox probes similarly later)
-        #     canon = probe_canon_sheet_counters(self.ip, self.community, timeout=2)
-        #      # 3) Decide what to publish as "total_pages" (and include source + splits)
-        #     totals = choose_preferred_totals(generic_engine_total, canon)
-        #     data.update(totals)
+        print("detected vendor:", vendor)
 
         # Vendor-specific counters with Canon-style keys
         if vendor == "Canon":
+            print("entered canon")
             counters = probe_canon(self.ip, self.community, timeout=2)
         elif vendor == "Ricoh":
             counters = probe_ricoh(self.ip, self.community, timeout=2)
@@ -1177,37 +1063,31 @@ class SNMPStatusWorker(QThread):
         elif vendor == "Konica Minolta":
             counters = probe_konica_minolta(self.ip, self.community, timeout=2)
         else:
+            print("enteretd in else")
             # Unknown vendor: fallback to standard
             eng = as_int(data.get("engine_total_impressions"))
             counters = {
                 "vendor": vendor,
-                "total_pages": eng,
+                # "total_pages": eng,
                 "a3_pages": None,
                 "a4_pages": None,
                 "engine_total_impressions": eng,
                 "counter_source": "printer_mib_engine",
                 "debug_counter_oids": {
                     "printer_mib_engine_total": PRINTER_MIB_TOTAL_OID,
+             
                 },
             }
-
-        # Merge counters into payload (keeping your existing fields)
         data.update(counters)
         print("data 1", data)
-        # === NEW: trays ===
-        # trays = fetch_trays(self.ip, self.community, timeout=2, retries=1)
-        # data["tray_count"] = len(trays)
-        # data["trays"] = trays
-
-
-
-
-
         color_info = probe_supplies_colors(self.ip, self.community, max_idx=10, timeout=2)
+        if vendor == "Canon":
+            color_info = probe_canon_supplies(self.ip, self.community, timeout=2)
+        else:
+            color_info = probe_supplies_colors(self.ip, self.community, max_idx=10, timeout=2)
         data["is_color_printer"] = color_info["is_color"]
         data["toners"] = color_info["colors"]
         data["supplies_raw"] = color_info["raw"]
-
         # ERROR messages only (strings). Empty list means no errors; UI will show text.
         data["errorMessages"] = fetch_error_logs_generic_clone(self.ip, self.community, max_rows=50)
         data["alerts_raw"] = fetch_prt_alerts_direct(self.ip, self.community, timeout=2)
@@ -1222,7 +1102,6 @@ class LiveStatusDialog(QDialog):
         self.ip = ip
         self.serial_number = serial_number
         self.community = community
-
         self.form = QFormLayout()
         self.l_total_pages = QLabel("Loading…")
         self.l_toner = QLabel("Loading…")
@@ -1230,7 +1109,6 @@ class LiveStatusDialog(QDialog):
         self.l_tray = QLabel("Loading…")
         self.l_errors = QLabel("Loading…")
         self.l_errors.setWordWrap(True)
-
         self.form.addRow("Total Pages:", self.l_total_pages)
         self.form.addRow("Toner Level (%):", self.l_toner)
         self.form.addRow("Cartridge:", self.l_cart)
@@ -1247,7 +1125,6 @@ class LiveStatusDialog(QDialog):
         vbox.addWidget(btn_refresh)
         vbox.addWidget(btn_close)
         self.setLayout(vbox)
-
         self.worker = None
         self.refresh_now()
 
@@ -1403,7 +1280,6 @@ class SchedulerWorker(QThread):
             self.ok.emit()
         except Exception as e:
             self.err.emit(str(e))
-
 # add a new printer dialog
 class AddPrinterDialog(QDialog):
     def __init__(self, parent=None):

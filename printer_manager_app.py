@@ -1318,7 +1318,7 @@ class LiveStatusDialog(QDialog):
         #     payload["errorLogs"] = errors
         # else:
         #     payload["errorText"] = "No errors found"
-
+        # "serialNumber": "WJU02427",
         sending_json = {
             "serialNumber": self.serial_number,
             "totalPagesPrinted": total_pages,
@@ -1329,6 +1329,7 @@ class LiveStatusDialog(QDialog):
             "yellowTonerLevel": 0,
             "isColorPrinter": d.get("is_color_printer", False),
             "rawPayload": payload,
+            "isOnline": True,
         }
         if errors:
             sending_json["errorLogs"] = errors
